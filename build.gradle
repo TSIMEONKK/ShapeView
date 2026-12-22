@@ -13,8 +13,8 @@ buildscript {
         jcenter()
     }
     dependencies {
-        // AGP 7.0.4 是当前 Android Studio 支持的最低版本，并与 JDK 11 兼容。
-        classpath 'com.android.tools.build:gradle:7.0.4'
+        // AGP 7.2.2 满足新版 Android Studio 对 AGP 最低 7.2.0 的要求，并与 JDK 11 兼容。
+        classpath 'com.android.tools.build:gradle:7.2.2'
     }
 }
 

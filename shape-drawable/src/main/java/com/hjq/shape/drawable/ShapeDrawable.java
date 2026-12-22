@@ -1,12 +1,15 @@
 package com.hjq.shape.drawable;
 
 import android.annotation.SuppressLint;
+import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
 import android.graphics.DashPathEffect;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
@@ -19,6 +22,7 @@ import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.support.annotation.ColorInt;
 import android.support.annotation.NonNull;
+import android.support.annotation.Nullable;
 import android.view.Gravity;
 import android.view.View;
 
@@ -33,6 +37,18 @@ public class ShapeDrawable extends Drawable {
     /** 调试开关：在硬件 Canvas 上模拟 API < 28 的能力边界。 */
     private static volatile boolean sForceBelowApi28ForDebug;
 
+    /** 4x4 Bayer 有序抖动矩阵，值范围 0~15。 */
+    private static final int[][] BAYER_MATRIX = {
+            {0, 8, 2, 10},
+            {12, 4, 14, 6},
+            {3, 11, 1, 9},
+            {15, 7, 13, 5}
+    };
+    /** 抖动纹理固定为 4 行，与 Bayer 矩阵行数及纵向 REPEAT 模式对应。 */
+    private static final int DITHER_TEXTURE_HEIGHT = BAYER_MATRIX.length;
+    /** 抖动纹理宽度防御上限：仅拦截异常大画布，远高于正常设备全屏渐变长度。 */
+    private static final int MAX_DITHER_TEXTURE_WIDTH = 32768;
+
     private ShapeState mShapeState;
 
     private final Paint mSolidPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -42,6 +58,19 @@ public class ShapeDrawable extends Drawable {
     private ColorFilter mColorFilter;   // optional, set by the caller
     private int mAlpha = 0xFF;  // modified by the caller
     private boolean mDither;
+
+    /** 填充线性渐变的原生 Shader，用于软件 Canvas、非双色等场景回退。 */
+    private Shader mSolidGradientShader;
+    /** 填充线性渐变的起止点坐标与两端颜色，与 mSolidGradientShader 对应，同时作为抖动纹理缓存 key。 */
+    private float mSolidGradientStartX;
+    private float mSolidGradientStartY;
+    private float mSolidGradientEndX;
+    private float mSolidGradientEndY;
+    private int mSolidGradientStartColor;
+    private int mSolidGradientEndColor;
+    /** 当前 Drawable 缓存的填充渐变抖动纹理，仅当渐变坐标或颜色变化时才重建。 */
+    @Nullable
+    private SolidDitherTexture mSolidDitherTexture;
 
     private final Path mPath = new Path();
     private final RectF mRect = new RectF();
@@ -156,6 +185,14 @@ public class ShapeDrawable extends Drawable {
     public ShapeDrawable setType(@ShapeTypeLimit int shape) {
         mRingPath = null;
         mShapeState.setType(shape);
+        if (shape == ShapeType.LINE) {
+            // 线条只绘制描边：若填充画笔仍持有抖动 Shader，先恢复原生 Shader 真正解除 Bitmap 引用
+            // （不主动 recycle，避免历史 DisplayList 仍引用时异常）。
+            if (mSolidDitherTexture != null && mSolidPaint.getShader() == mSolidDitherTexture.shader) {
+                mSolidPaint.setShader(mSolidGradientShader);
+            }
+            mSolidDitherTexture = null;
+        }
         mPathDirty = true;
         invalidateSelf();
         return this;
@@ -578,10 +615,16 @@ public class ShapeDrawable extends Drawable {
         final int currFillAlpha = modulateAlpha(prevFillAlpha);
         final int currStrokeAlpha = modulateAlpha(prevStrokeAlpha);
 
-        final boolean haveShadow = mShapeState.shadowSize > 0;
+        final ShapeState st = mShapeState;
+        final boolean haveShadow = st.shadowSize > 0;
         final boolean haveStroke = currStrokeAlpha > 0 && mStrokePaint.getStrokeWidth() > 0;
         final boolean haveFill = currFillAlpha > 0;
-        final ShapeState st = mShapeState;
+        // 只有可见填充才需要选择 Shader；线条仅绘制描边，不生成填充纹理。
+        final boolean canUseFillShader = haveFill && st.shapeType != ShapeType.LINE;
+        if (canUseFillShader) {
+            applySolidDitherShader(canvas);
+        }
+
         // API < 28 的硬件 Canvas 不支持非文本阴影和线条 PathEffect；软件 Canvas 可正常绘制。
         final boolean hardwareBelow28 = st.shadowHardware && canvas.isHardwareAccelerated() && isBelowApi28();
         final boolean drawLegacyShadow = haveShadow && !st.shadowHardware;
@@ -829,8 +872,15 @@ public class ShapeDrawable extends Drawable {
 
     @Override
     public boolean onLayoutDirectionChanged(int layoutDirection) {
+        if (mLayoutDirection == layoutDirection) {
+            return false;
+        }
         mLayoutDirection = layoutDirection;
-        return mShapeState.shapeType == ShapeType.LINE;
+        // 渐变方向、阴影留白与路径都可能依赖布局方向，必须强制重算并触发重绘。
+        mRectDirty = true;
+        mPathDirty = true;
+        invalidateSelf();
+        return true;
     }
 
     private int modulateAlpha(int alpha) {
@@ -961,6 +1011,9 @@ public class ShapeDrawable extends Drawable {
 
         mRectDirty = false;
 
+        // 几何重建时原生线性 Shader 会在下方重新创建；抖动纹理按参数 key 在绘制时复用。
+        mSolidGradientShader = null;
+
         Rect bounds = getBounds();
         float inset = mStrokePaint.getStrokeWidth() * 0.5f;
 
@@ -1016,11 +1069,13 @@ public class ShapeDrawable extends Drawable {
             // 空尺寸控件不创建起止点重合的 LinearGradient，避免系统抛参数异常。
             mSolidPaint.setShader(null);
             mStrokePaint.setShader(null);
+            mSolidDitherTexture = null;
             return false;
         }
 
         if (st.solidColors == null) {
             mSolidPaint.setShader(null);
+            mSolidDitherTexture = null;
         }
 
         if (st.strokeColors == null) {
@@ -1030,13 +1085,36 @@ public class ShapeDrawable extends Drawable {
         if (st.solidColors != null) {
             RectF rect = mRect;
 
+            if (st.solidGradientType != ShapeGradientType.LINEAR_GRADIENT) {
+                // 径向、扫描等非填充线性渐变的旧抖动纹理缓存直接释放（不主动 recycle）。
+                mSolidDitherTexture = null;
+                mSolidGradientStartColor = 0;
+                mSolidGradientEndColor = 0;
+            }
+
             switch (st.solidGradientType) {
                 case ShapeGradientType.LINEAR_GRADIENT: {
                     final float level = st.useLevel ? getLevel() / 10000f : 1f;
                     float[] coordinate = ShapeDrawableUtils.computeLinearGradientCoordinate(
                         mLayoutDirection, mRect, level, st.solidGradientOrientation);
-                    mSolidPaint.setShader(new LinearGradient(coordinate[0], coordinate[1], coordinate[2], coordinate[3],
-                            st.solidColors, st.positions, Shader.TileMode.CLAMP));
+                    mSolidGradientStartX = coordinate[0];
+                    mSolidGradientStartY = coordinate[1];
+                    mSolidGradientEndX = coordinate[2];
+                    mSolidGradientEndY = coordinate[3];
+                    if (st.solidColors.length == 2 && st.positions == null) {
+                        // 记录当前两端颜色，与坐标一起作为抖动纹理的缓存 key。
+                        mSolidGradientStartColor = st.solidColors[0];
+                        mSolidGradientEndColor = st.solidColors[1];
+                    } else {
+                        // 不满足抖动条件时释放旧缓存，避免无意义持有纹理。
+                        mSolidDitherTexture = null;
+                        mSolidGradientStartColor = 0;
+                        mSolidGradientEndColor = 0;
+                    }
+                    LinearGradient shader = new LinearGradient(coordinate[0], coordinate[1], coordinate[2], coordinate[3],
+                            st.solidColors, st.positions, Shader.TileMode.CLAMP);
+                    mSolidGradientShader = shader;
+                    mSolidPaint.setShader(shader);
                     break;
                 }
                 case ShapeGradientType.RADIAL_GRADIENT: {
@@ -1088,8 +1166,15 @@ public class ShapeDrawable extends Drawable {
                     mSolidPaint.setShader(new SweepGradient(x0, y0, tempSolidColors, tempSolidPositions));
                     break;
                 }
-                default:
+                default: {
+                    // 非法渐变类型不保留上一次的 Shader 和纹理缓存，避免残旧内容继续显示。
+                    mSolidPaint.setShader(null);
+                    mSolidGradientShader = null;
+                    mSolidDitherTexture = null;
+                    mSolidGradientStartColor = 0;
+                    mSolidGradientEndColor = 0;
                     break;
+                }
             }
 
             // If we don't have a solid color, the alpha channel must be
@@ -1124,6 +1209,244 @@ public class ShapeDrawable extends Drawable {
             }
         }
         return !mRect.isEmpty();
+    }
+
+    /**
+     * 根据当前 Canvas 能力选择填充渐变 Shader。
+     * 只有硬件阴影、硬件加速 Canvas、双色且无自定义停靠点的线性渐变才自动使用抖动纹理，
+     * 其他情况保持原生 Shader，确保软件绘制与兼容性。
+     */
+    private void applySolidDitherShader(@NonNull Canvas canvas) {
+        final ShapeState st = mShapeState;
+        if (st.solidGradientType != ShapeGradientType.LINEAR_GRADIENT || st.solidColors == null) {
+            // 纯色、径向、扫描渐变不参与抖动。
+            return;
+        }
+        if (!st.shadowHardware) {
+            // 关闭硬件阴影时释放旧抖动纹理缓存（不主动 recycle），回退原生绘制。
+            mSolidDitherTexture = null;
+            mSolidPaint.setShader(mSolidGradientShader);
+            return;
+        }
+        if (st.useLevel) {
+            // level 驱动的渐变端点会逐帧变化，保持原生 Shader，避免每帧重建 Bitmap 和 GPU 纹理。
+            mSolidDitherTexture = null;
+            mSolidPaint.setShader(mSolidGradientShader);
+            return;
+        }
+        // mSolidGradientShader 与缓存 key 同源生成；它为空说明当前没有有效的原生渐变快照，不复用旧纹理。
+        if (mSolidGradientShader == null || !canvas.isHardwareAccelerated()
+                || st.solidColors.length != 2 || st.positions != null) {
+            // 软件 Canvas 回退原生并保留缓存供切回硬件复用；非双色和自定义停靠点已在重算时清理缓存。
+            mSolidPaint.setShader(mSolidGradientShader);
+            return;
+        }
+        final int startColor = mSolidGradientStartColor;
+        final int endColor = mSolidGradientEndColor;
+        if ((startColor >>> 24) == 0 && (endColor >>> 24) == 0) {
+            // 两端颜色全透明时无需分配整张透明纹理，回退原生渐变即可。
+            mSolidDitherTexture = null;
+            mSolidPaint.setShader(mSolidGradientShader);
+            return;
+        }
+        final int maxTextureWidth = Math.min(MAX_DITHER_TEXTURE_WIDTH, canvas.getMaximumBitmapWidth());
+        if (maxTextureWidth <= 0) {
+            mSolidPaint.setShader(mSolidGradientShader);
+            return;
+        }
+        SolidDitherTexture dither = mSolidDitherTexture;
+        if (dither == null || !dither.matches(mSolidGradientStartX, mSolidGradientStartY,
+                mSolidGradientEndX, mSolidGradientEndY,
+                startColor, endColor, maxTextureWidth)) {
+            dither = createSolidDitherTexture(mSolidGradientStartX, mSolidGradientStartY,
+                    mSolidGradientEndX, mSolidGradientEndY,
+                    startColor, endColor, maxTextureWidth);
+            mSolidDitherTexture = dither;
+        }
+        if (dither.shader != null) {
+            // 抖动纹理必须关闭滤波，避免相邻 texel 被双线性平滑后重新形成色带。
+            // mSolidPaint 为当前 Drawable 私有画笔，始终关闭滤波不会影响其他绘制。
+            mSolidPaint.setFilterBitmap(false);
+            mSolidPaint.setShader(dither.shader);
+            return;
+        }
+        // 纹理创建失败（几何无效、超出硬件纹理上限或 OOM）时回退原生线性渐变。
+        mSolidPaint.setShader(mSolidGradientShader);
+    }
+
+    /**
+     * 按指定的渐变端点与颜色生成 4 行 Bayer 抖动纹理缓存。
+     * 每个 ShapeDrawable 独立复用一张纹理；宽度补为 2 的幂以兼容旧版 GLES2 的 REPEAT 纹理要求。
+     * 几何无效、超出硬件最大纹理尺寸或异常时返回 shader 为 null 的缓存。
+     */
+    @NonNull
+    private static SolidDitherTexture createSolidDitherTexture(float startX, float startY,
+                                                               float endX, float endY,
+                                                               int startColor, int endColor,
+                                                               int maxTextureWidth) {
+        if (isNotFinite(startX) || isNotFinite(startY) || isNotFinite(endX) || isNotFinite(endY)) {
+            return new SolidDitherTexture(null, 0, startX, startY, endX, endY,
+                    startColor, endColor, maxTextureWidth);
+        }
+        final float deltaX = endX - startX;
+        final float deltaY = endY - startY;
+        final double length = Math.hypot(deltaX, deltaY);
+        // !(length > 0.0) 同时拦截 0、负数和 NaN；Infinity 会命中宽度上限。
+        if (!(length > 0.0) || length > MAX_DITHER_TEXTURE_WIDTH) {
+            return new SolidDitherTexture(null, 0, startX, startY, endX, endY,
+                    startColor, endColor, maxTextureWidth);
+        }
+        final int gradientPixelLength = (int) Math.ceil(length);
+        final int textureWidth = nextPowerOfTwo(gradientPixelLength);
+        // 宽度不超过 Canvas 硬件纹理上限，避免纹理上传失败导致页面填充或阴影异常。
+        if (textureWidth <= 0 || textureWidth > maxTextureWidth) {
+            return new SolidDitherTexture(null, 0, startX, startY, endX, endY,
+                    startColor, endColor, maxTextureWidth);
+        }
+        final Bitmap bitmap;
+        try {
+            bitmap = Bitmap.createBitmap(textureWidth, DITHER_TEXTURE_HEIGHT, Bitmap.Config.ARGB_8888);
+            bitmap.setPixels(createDitherPixels(startColor, endColor, textureWidth,
+                            gradientPixelLength, (float) length),
+                    0, textureWidth, 0, 0, textureWidth, DITHER_TEXTURE_HEIGHT);
+        } catch (RuntimeException | OutOfMemoryError ignored) {
+            // 极端尺寸或内存不足时回退原生 LinearGradient，不影响正常绘制。
+            return new SolidDitherTexture(null, 0, startX, startY, endX, endY,
+                    startColor, endColor, maxTextureWidth);
+        }
+        final BitmapShader shader = new BitmapShader(bitmap,
+                Shader.TileMode.CLAMP, Shader.TileMode.REPEAT);
+        // 纹理横向 1 texel 对应 1 像素渐变（宽度补为 2 的幂后仅绘制前 gradientPixelLength 列），
+        // 纵向每 4 行重复，对应 4x4 Bayer 矩阵；局部矩阵负责旋转到渐变方向。
+        final float unitX = deltaX / (float) length;
+        final float unitY = deltaY / (float) length;
+        Matrix matrix = new Matrix();
+        matrix.setValues(new float[]{
+                unitX, -unitY, startX,
+                unitY, unitX, startY,
+                0f, 0f, 1f
+        });
+        shader.setLocalMatrix(matrix);
+        return new SolidDitherTexture(shader, textureWidth, startX, startY, endX, endY,
+                startColor, endColor, maxTextureWidth);
+    }
+
+    /**
+     * 生成 4 行抖动纹理像素：在预乘 alpha 空间线性插值，抖动预乘 RGB，alpha 保持线性插值，
+     * 以与原生 LinearGradient 的混合结果保持一致并避免半透明渐变偏暗。
+     */
+    private static int[] createDitherPixels(int startColor, int endColor, int width,
+                                            int gradientPixelLength, float gradientLength) {
+        final int startAlpha = (startColor >>> 24) & 0xFF;
+        final int endAlpha = (endColor >>> 24) & 0xFF;
+        final float startRed = ((startColor >> 16) & 0xFF) * startAlpha / 255f;
+        final float startGreen = ((startColor >> 8) & 0xFF) * startAlpha / 255f;
+        final float startBlue = (startColor & 0xFF) * startAlpha / 255f;
+        final float endRed = ((endColor >> 16) & 0xFF) * endAlpha / 255f;
+        final float endGreen = ((endColor >> 8) & 0xFF) * endAlpha / 255f;
+        final float endBlue = (endColor & 0xFF) * endAlpha / 255f;
+
+        final int[] pixels = new int[width * DITHER_TEXTURE_HEIGHT];
+        for (int x = 0; x < width; x++) {
+            // 每列中心对应渐变像素位置 (x + 0.5) / 渐变像素长度；补齐尾部使用终点颜色。
+            final float position = x < gradientPixelLength ?
+                    (float) Math.min(1.0, (x + 0.5) / gradientLength) : 1f;
+            final int alpha = Math.round(startAlpha + (endAlpha - startAlpha) * position);
+            final float red = startRed + (endRed - startRed) * position;
+            final float green = startGreen + (endGreen - startGreen) * position;
+            final float blue = startBlue + (endBlue - startBlue) * position;
+            for (int y = 0; y < DITHER_TEXTURE_HEIGHT; y++) {
+                final float threshold = (BAYER_MATRIX[y][x & 3] + 0.5f) / 16f;
+                final int ditheredRed = ditherPremultipliedComponent(red, alpha, threshold);
+                final int ditheredGreen = ditherPremultipliedComponent(green, alpha, threshold);
+                final int ditheredBlue = ditherPremultipliedComponent(blue, alpha, threshold);
+                pixels[y * width + x] = Color.argb(alpha,
+                        unpremultiplyComponent(ditheredRed, alpha),
+                        unpremultiplyComponent(ditheredGreen, alpha),
+                        unpremultiplyComponent(ditheredBlue, alpha));
+            }
+        }
+        return pixels;
+    }
+
+    /** 返回不小于指定值的最小 2 的幂，用于满足旧版 GLES2 纹理对 2 的幂尺寸的要求。 */
+    private static int nextPowerOfTwo(int value) {
+        if (value <= 1) {
+            return 1;
+        }
+        // 调用方已拦截超过 MAX_DITHER_TEXTURE_WIDTH 的长度，不会发生位移溢出。
+        return 1 << (32 - Integer.numberOfLeadingZeros(value - 1));
+    }
+
+    /** 对预乘颜色分量做有序抖动，结果限制在 [0, alpha] 内，避免预乘值越界。 */
+    private static int ditherPremultipliedComponent(float premultiplied, int alpha, float threshold) {
+        int value = (int) Math.floor(premultiplied + threshold);
+        if (value < 0) {
+            return 0;
+        }
+        return Math.min(value, alpha);
+    }
+
+    /** 将抖动后的预乘分量还原为非预乘颜色，供 Bitmap 预乘存储和 Shader 采样使用。 */
+    private static int unpremultiplyComponent(int premultiplied, int alpha) {
+        if (alpha == 0 || premultiplied <= 0) {
+            return 0;
+        }
+        return Math.min(255, (premultiplied * 255 + alpha / 2) / alpha);
+    }
+
+    /** 判断浮点数是否为 NaN 或无穷大，避免异常坐标导致纹理尺寸计算失败。 */
+    private static boolean isNotFinite(float value) {
+        return Float.isNaN(value) || Float.isInfinite(value);
+    }
+
+    /**
+     * 填充渐变抖动纹理及其生成参数缓存。
+     * 只有渐变起止坐标、两端颜色或所需纹理宽度变化时才重建纹理，避免阴影、描边等无关属性更新触发 Bitmap 分配。
+     */
+    private static final class SolidDitherTexture {
+
+        @Nullable
+        final Shader shader;
+        final int textureWidth;
+        final float startX;
+        final float startY;
+        final float endX;
+        final float endY;
+        final int startColor;
+        final int endColor;
+        final int maxTextureWidth;
+
+        SolidDitherTexture(@Nullable Shader shader, int textureWidth, float startX, float startY,
+                           float endX, float endY, int startColor, int endColor,
+                           int maxTextureWidth) {
+            this.shader = shader;
+            this.textureWidth = textureWidth;
+            this.startX = startX;
+            this.startY = startY;
+            this.endX = endX;
+            this.endY = endY;
+            this.startColor = startColor;
+            this.endColor = endColor;
+            this.maxTextureWidth = maxTextureWidth;
+        }
+
+        boolean matches(float startX, float startY, float endX, float endY,
+                        int startColor, int endColor, int maxTextureWidth) {
+            if (this.startColor != startColor || this.endColor != endColor
+                    || Float.floatToIntBits(this.startX) != Float.floatToIntBits(startX)
+                    || Float.floatToIntBits(this.startY) != Float.floatToIntBits(startY)
+                    || Float.floatToIntBits(this.endX) != Float.floatToIntBits(endX)
+                    || Float.floatToIntBits(this.endY) != Float.floatToIntBits(endY)) {
+                return false;
+            }
+            if (shader != null) {
+                // 已生成的纹理只要不超过当前 Canvas 上限即可复用，避免不同 Canvas 交替时反复重建。
+                return textureWidth <= maxTextureWidth;
+            }
+            // 失败缓存仅在 Canvas 上限变化时重试，避免几何非法或 OOM 时每帧重复分配。
+            return this.maxTextureWidth == maxTextureWidth;
+        }
     }
 
     @Override
